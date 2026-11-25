@@ -215,8 +215,8 @@ class Layout:
 
     @classmethod
     def shell_width(cls):
-        if CARDS == 1:
-            return BADGE_W + COMPACT_W
+        if CARDS <= 2:
+            return (BADGE_W + COMPACT_W) * CARDS
         return cls.shell_pad_x * 2 + cls.card_w * CARDS + cls.card_gap * (CARDS - 1)
 
 
@@ -245,18 +245,10 @@ _DAYS = ("Sen", "Sel", "Rab", "Kam", "Jum", "Sab", "Min")
 
 
 def reset_clock(resets, now):
-    """The local wall-clock time of a reset, 12-hour like the taskbar clock
-    (16 Okt 2026: Arif finds `2:30 PM` easier to read than `4j 20m`).
-    Tomorrow gets `besok`, later a weekday."""
+    """Show the local reset time in 12-hour format."""
     at = time.localtime(resets)
-    clock = "%d:%02d %s" % ((at.tm_hour + 11) % 12 + 1, at.tm_min,
-                            "AM" if at.tm_hour < 12 else "PM")
-    days = (datetime.date(*at[:3]) - datetime.date(*time.localtime(now)[:3])).days
-    if days <= 0:
-        return clock
-    if days == 1:
-        return "besok " + clock
-    return "%s %s" % (_DAYS[at.tm_wday], clock)
+    return "%d:%02d %s" % ((at.tm_hour + 11) % 12 + 1, at.tm_min,
+                           "AM" if at.tm_hour < 12 else "PM")
 
 
 def _card_texts(entry, now):
@@ -295,8 +287,22 @@ def _card_texts(entry, now):
 
 def render_strip(entries, scale, height, now, hover=None, bg=None):
     """The always-on-top strip: one card per provider."""
-    if len(entries) == 1:
-        return render_compact(entries[0], scale, height, now, hover, bg)
+    if len(entries) <= 2:
+        images, hitboxes = [], []
+        offset = 0
+        for index, entry in enumerate(entries):
+            image, boxes = render_compact(entry, scale, height, now,
+                                           0 if hover == index else None, bg)
+            images.append(image)
+            hitboxes.extend((name, x0 + offset, y0, x1 + offset, y1)
+                            for name, x0, y0, x1, y1 in boxes)
+            offset += image.width
+        combined = Image.new("RGB", (offset, images[0].height))
+        offset = 0
+        for image in images:
+            combined.paste(image, (offset, 0))
+            offset += image.width
+        return combined, hitboxes
     L = Layout
     s = scale
     canvas = Canvas(L.shell_width(), height, s)

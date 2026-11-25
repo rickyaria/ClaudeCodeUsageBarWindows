@@ -292,6 +292,7 @@ def read_claude():
 # --------------------------------------------------------------------------
 
 _codex_cache = {"key": None, "value": None}
+_codex_live_cache = {"at": 0, "limits": None}
 
 _CODEX_PLANS = {"go": "Go", "plus": "Plus", "pro": "Pro", "team": "Team",
                 "business": "Business", "enterprise": "Enterprise", "edu": "Edu"}
@@ -346,14 +347,42 @@ def read_codex():
     elif auth.get("OPENAI_API_KEY"):
         result["account"] = "API key"
 
-    limits = _codex_rate_limits()
+    # Ask Codex itself: rollout files can remain unchanged for days when the
+    # user works in a different client, so their last percentage can be stale.
+    try:
+        if time.monotonic() - _codex_live_cache["at"] >= 60:
+            import importlib.util
+            path = HOME / "codex-auto-lanjut" / "auto_lanjut.py"
+            spec = importlib.util.spec_from_file_location("codex_quota_client", path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            client = module.Client()
+            try:
+                live = client.call("account/rateLimits/read", {})
+            finally:
+                client.close()
+            _codex_live_cache.update(at=time.monotonic(), limits=live.get("rateLimits"))
+        raw = _codex_live_cache["limits"] or {}
+        limits = {
+            "plan_type": raw.get("planType"),
+            "credits": raw.get("credits"),
+        }
+        for name in ("primary", "secondary"):
+            window = raw.get(name)
+            if window:
+                limits[name] = {"used_percent": window.get("usedPercent"),
+                                "window_minutes": window.get("windowDurationMins"),
+                                "resets_at": window.get("resetsAt")}
+        if not raw:
+            limits = None
+    except Exception:
+        limits = None
     if not limits:
         if result["signed_in"]:
-            result["note"] = ("Codex baru mengirim angka limit setelah balasan "
-                              "pertama di sebuah sesi. Jalankan satu prompt.")
+            result["note"] = "Kuota Codex belum dapat dibaca. Coba refresh."
         return result
 
-    result["source"] = "sesi Codex"
+    result["source"] = "Codex app-server"
     result["plan"] = _CODEX_PLANS.get(limits.get("plan_type") or "",
                                       (limits.get("plan_type") or "").title())
     result["metrics"] = [m for m in (
@@ -367,12 +396,7 @@ def read_codex():
     elif credits.get("balance") is not None:
         result["note"] = "Sisa kredit: %s" % credits["balance"]
 
-    newest = _newest(_codex_rollouts(1))
-    if newest:
-        try:
-            result["updated_at"] = newest.stat().st_mtime
-        except OSError:
-            pass
+    result["updated_at"] = time.time() - (time.monotonic() - _codex_live_cache["at"])
     return result
 
 
@@ -483,7 +507,7 @@ def read_antigravity():
 
 # --------------------------------------------------------------------------
 
-READERS = (read_claude,)  # 10 Okt 2026: Arif minta sisakan Claude Code saja
+READERS = (read_codex, read_claude)
 
 
 def _is_stale(entry) -> bool:

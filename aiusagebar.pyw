@@ -253,6 +253,7 @@ DEFAULT_CONFIG = {
     "x": None,
     "y": None,
     "opacity": 100,
+    "position_locked": True,
     "limits": {},          # provider id -> self-declared cap, e.g. antigravity
     "accounts": {},        # Claude email -> {"label": "ABC", "color": "#RRGGBB"}
 }
@@ -434,7 +435,7 @@ class UsageBar:
         return height if 24 < height < 200 else round(48 * scale)
 
     def _strip_height(self, scale):
-        if render.CARDS == 1:
+        if render.CARDS <= 2:
             return render.COMPACT_H
         return max(30, round(self._taskbar_height_for(scale) / scale) - 6)
 
@@ -449,7 +450,7 @@ class UsageBar:
         # logical px (511 px at 150 %) left of the taskbar's right edge, i.e.
         # right of Net Speed Bar, before the tray icons; the account pill
         # grows to the left of that.
-        offset = round((340.67 + render.BADGE_W) * self.scale)
+        offset = round((340.67 + render.BADGE_W + (render.CARDS - 1) * (render.BADGE_W + render.COMPACT_W)) * self.scale)
         if rect and 24 < rect[3] - rect[1] < 200:
             x = rect[2] - offset
             y = rect[1] + (rect[3] - rect[1] - height) // 2
@@ -487,14 +488,16 @@ class UsageBar:
             self.scale, self.height = scale, height
             self._strip_signature = None
             self._draw_strip()
-        if changed or self.config.get("x") is None:
-            self._place()
-        else:
-            # A resolution drop can leave a remembered position off-screen.
-            x, y = self._clamp(self.root.winfo_x(), self.root.winfo_y(),
-                               self.root.winfo_width(), self.root.winfo_height())
-            if (x, y) != (self.root.winfo_x(), self.root.winfo_y()):
-                self.root.geometry("+%d+%d" % (x, y))
+        if self._drag:
+            return
+        # At sign-in Windows can briefly report the strip as minimised
+        # (-32000, -32000); clamping *that* used to park it in the top-left
+        # corner for good (25 Nov 2026). So never re-clamp where the window
+        # happens to be: always re-dock to the saved spot (or the default),
+        # which _place() also keeps on-screen after a resolution change.
+        if self.root.state() != "normal":
+            self.root.deiconify()
+        self._place()
 
     def _relayout_loop(self):
         self._relayout()
@@ -618,7 +621,9 @@ class UsageBar:
             pass
         if latest is not None:
             for entry in latest:
-                entry["badge"] = account_badge(self.config, entry.get("account"))
+                entry["badge"] = ({"label": "CDX", "color": "#19C37D"}
+                                  if entry["id"] == "codex" else
+                                  account_badge(self.config, entry.get("account")))
             self.entries = latest
             self._draw_strip()
             if self.panel_for:
@@ -700,6 +705,8 @@ class UsageBar:
         if abs(dx) > 3 or abs(dy) > 3:
             self._drag["moved"] = True
             self._hide_panel()
+        if self.config.get("position_locked", True):
+            return
         if self._drag["moved"]:
             x, y = self._clamp(self._drag["ox"] + dx, self._drag["oy"] + dy,
                                self.root.winfo_width(), self.root.winfo_height())
@@ -710,6 +717,8 @@ class UsageBar:
         if not drag:
             return
         if drag["moved"]:
+            if self.config.get("position_locked", True):
+                return
             self.config["x"] = self.root.winfo_x()
             self.config["y"] = self.root.winfo_y()
             save_config(self.config)
@@ -769,7 +778,7 @@ class UsageBar:
         self.menu = tk.Menu(self.root, **style)
 
         accounts = tk.Menu(self.menu, **style)
-        for pid, label in (("claude", "Claude Code"),):
+        for pid, label in (("codex", "Codex"), ("claude", "Claude Code")):
             sub = tk.Menu(accounts, **style)
             sub.add_command(label="Login…",
                             command=lambda p=pid: self._act("login", p))
@@ -787,6 +796,10 @@ class UsageBar:
             opacity.add_command(label="%d%%" % value,
                                 command=lambda v=value: self._set_opacity(v))
         self.menu.add_cascade(label="Transparansi", menu=opacity)
+        self.locked_var = tk.BooleanVar(value=self.config.get("position_locked", True))
+        self.menu.add_checkbutton(label="Kunci posisi", variable=self.locked_var,
+                                  command=self._toggle_position_lock,
+                                  selectcolor="#4c8df6")
         self.menu.add_command(label="Kembalikan ke posisi awal",
                               command=self._reset_position)
         self.menu.add_separator()
@@ -814,6 +827,10 @@ class UsageBar:
         self.config["opacity"] = value
         save_config(self.config)
         self._apply_opacity()
+
+    def _toggle_position_lock(self):
+        self.config["position_locked"] = bool(self.locked_var.get())
+        save_config(self.config)
 
     def _reset_position(self):
         self.config["x"] = self.config["y"] = None
