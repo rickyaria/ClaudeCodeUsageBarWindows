@@ -1,9 +1,13 @@
 """Sign-in state and usage readings for Claude Code, Codex and Antigravity.
 
-Every number here comes from a file one of the three CLIs already writes on
-this machine. Nothing calls a vendor API, and nothing reads a credential
-store or a browser cookie jar -- the presence of a credentials file is used
-as a sign-in flag, never its contents.
+Claude's percentages come straight from Anthropic's usage endpoint (the one
+Claude Code's own `/usage` uses), authorised with the Claude Code sign-in in
+~/.claude/.credentials.json. That token is sent only to Anthropic, and when it
+has expired it is renewed the way Claude Code renews it, with the new token
+written back to the same file so the CLI stays signed in. The status line
+hook's file is the fallback when the server cannot be reached.
+
+The other providers' numbers come from files their CLIs already write.
 
 Where a provider simply does not publish its quota to disk (Antigravity keeps
 it in the running process) the reading says so instead of inventing a number.
@@ -16,7 +20,10 @@ import glob
 import json
 import os
 import re
+import tempfile
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 HOME = Path(os.environ.get("USERPROFILE") or Path.home())
@@ -243,6 +250,110 @@ def _claude_window(state, key, label, minutes):
     return metric(label, pct, _epoch(window.get("resets_at")), minutes)
 
 
+# -- live reading from Anthropic ---------------------------------------------
+# Constants as Claude Code 2.1.240 ships them (OAuth config block in claude.exe).
+
+USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
+CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+OAUTH_BETA = "oauth-2025-04-20"
+LIVE_EVERY = 120             # seconds between successful reads
+LIVE_BACKOFF = 300           # seconds to wait after a failure
+HTTP_TIMEOUT = 15
+
+_live = {"next": 0.0, "state": None, "error": ""}
+
+
+def _post_json(url, payload, headers=None):
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, method="POST", headers={
+        "Content-Type": "application/json", "Accept": "application/json",
+        "User-Agent": "ai-usage-bar", **(headers or {})})
+    with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+        return json.load(resp)
+
+
+def _get_json(url, token):
+    req = urllib.request.Request(url, headers={
+        "Authorization": "Bearer " + token, "anthropic-beta": OAUTH_BETA,
+        "Accept": "application/json", "User-Agent": "ai-usage-bar"})
+    with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+        return json.load(resp)
+
+
+def _write_credentials(path: Path, data):
+    """Atomic replace, so a crash can never leave a half-written sign-in."""
+    fd, tmp = tempfile.mkstemp(prefix=".credentials.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _access_token():
+    """A valid Claude Code access token, renewing it if it has expired."""
+    path = CLAUDE_DIR / ".credentials.json"
+    data = _load_json(path) or {}
+    oauth = data.get("claudeAiOauth") or {}
+    token = oauth.get("accessToken")
+    if not token:
+        raise RuntimeError("Claude Code belum login di komputer ini.")
+    expires = (oauth.get("expiresAt") or 0) / 1000.0
+    if expires - time.time() > 120:
+        return token
+
+    refresh = oauth.get("refreshToken")
+    if not refresh:
+        raise RuntimeError("Sesi Claude Code kedaluwarsa. Login ulang.")
+    scopes = oauth.get("scopes") or []
+    body = {"grant_type": "refresh_token", "refresh_token": refresh,
+            "client_id": CLIENT_ID}
+    if scopes:
+        body["scope"] = " ".join(scopes)
+    try:
+        fresh = _post_json(TOKEN_URL, body)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (400, 401):
+            raise RuntimeError("Sesi Claude Code kedaluwarsa. Login ulang.")
+        raise
+
+    # Claude Code may have renewed it while we were asking; theirs wins.
+    current = _load_json(path) or {}
+    cur_oauth = current.get("claudeAiOauth") or {}
+    if cur_oauth.get("refreshToken") != refresh and cur_oauth.get("accessToken"):
+        return cur_oauth["accessToken"]
+    cur_oauth.update(
+        accessToken=fresh["access_token"],
+        refreshToken=fresh.get("refresh_token") or refresh,
+        expiresAt=int((time.time() + float(fresh.get("expires_in") or 3600)) * 1000))
+    current["claudeAiOauth"] = cur_oauth
+    _write_credentials(path, current)
+    return cur_oauth["accessToken"]
+
+
+def _claude_live():
+    """Newest server reading, at most every LIVE_EVERY seconds; None if none."""
+    now = time.time()
+    if now < _live["next"]:
+        return _live["state"]
+    try:
+        body = _get_json(USAGE_URL, _access_token())
+        _live.update(state={"ts": now,
+                            "five_hour": body.get("five_hour") or {},
+                            "seven_day": body.get("seven_day") or {}},
+                     error="", next=now + LIVE_EVERY)
+    except Exception as exc:
+        reason = str(exc) if isinstance(exc, RuntimeError) else "Server Anthropic tidak terjangkau."
+        _live.update(error=reason, next=now + LIVE_BACKOFF)
+    return _live["state"]
+
+
 def read_claude():
     result = _blank("claude", "CLAUDE CODE", "#E0795A", "")
 
@@ -267,11 +378,14 @@ def read_claude():
         # that belongs to the account signed in now.
         hook = (hook.get("accounts") or {}).get(email)
     bridge = _load_json(CLAUDE_DIR / "usage-state-bridge.json")
-    candidates = [(s, tag) for s, tag in ((hook, "hook Claude Code"),
+    live = _claude_live()
+    candidates = [(s, tag) for s, tag in ((live, "server Anthropic"),
+                                          (hook, "hook Claude Code"),
                                           (bridge, "QuotaBar bridge")) if s]
     if not candidates:
-        result["note"] = ("Belum ada bacaan untuk akun ini. Kirim satu pesan "
-                          "di Claude Code, angkanya muncul setelah balasan.")
+        result["note"] = _live["error"] or (
+            "Belum ada bacaan untuk akun ini. Kirim satu pesan "
+            "di Claude Code, angkanya muncul setelah balasan.")
         return result
 
     state, source = max(candidates, key=lambda item: item[0].get("ts") or 0)
@@ -281,7 +395,12 @@ def read_claude():
         _claude_window(state, "five_hour", "5 jam", 300),
         _claude_window(state, "seven_day", "7 hari", 10080),
     ]
-    if source.startswith("hook"):
+    if source.startswith("server"):
+        result["note"] = ("Langsung dari server Anthropic, termasuk pemakaian "
+                          "di aplikasi desktop dan claude.ai.")
+    elif _live["error"]:
+        result["note"] = _live["error"] + " Menampilkan bacaan terakhir."
+    elif source.startswith("hook"):
         result["note"] = ("Hook hanya melihat pemakaian lewat Claude Code; "
                           "chat di claude.ai memakai jatah yang sama.")
     return result
@@ -507,7 +626,7 @@ def read_antigravity():
 
 # --------------------------------------------------------------------------
 
-READERS = (read_codex, read_claude)
+READERS = (read_claude,)
 
 
 def _is_stale(entry) -> bool:

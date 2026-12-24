@@ -33,6 +33,7 @@ from PIL import ImageTk                                     # noqa: E402
 
 import providers                                            # noqa: E402
 import render                                               # noqa: E402
+import dock                                                 # noqa: E402
 
 APP_NAME = "AIUsageBar"
 APP_DIR = Path(__file__).resolve().parent
@@ -45,6 +46,7 @@ KEY_HEX = "#%02x%02x%02x" % render.KEY
 POLL_SECONDS = 8            # how often the files are re-read
 TOPMOST_MS = 700            # how often z-order is checked
 RELAYOUT_MS = 30000         # how often the dock is re-measured
+DOCK_MS = 1000              # how often the strip follows the weather/tray edge
 PANEL_CLOSE_MS = 1200       # grace period after the pointer leaves the panel
 
 user32 = ctypes.windll.user32
@@ -202,6 +204,56 @@ def is_taskbar(hwnd):
         if not tray:
             return False
         return window_pid(hwnd) == window_pid(tray) != 0
+    except Exception:
+        return False
+
+
+# -- fullscreen detection ---------------------------------------------------
+# A topmost strip would otherwise sit on top of games, videos and F11 browsers.
+
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.MonitorFromWindow.restype = wintypes.HANDLE
+user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+MONITOR_DEFAULTTONEAREST = 2
+SW_HIDE, SW_SHOWNOACTIVATE = 0, 4
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+
+
+def fullscreen_over(own_hwnd):
+    """Is the foreground window fullscreen on the monitor `own_hwnd` is on?
+
+    Maximised windows stop at the taskbar (the work area), so only a window
+    that covers the whole monitor counts. The desktop and the shell itself
+    (explorer: taskbar, Progman, WorkerW) never count.
+    """
+    try:
+        fg = user32.GetForegroundWindow()
+        if not fg or fg == own_hwnd or window_pid(fg) == os.getpid():
+            return False
+        if user32.IsIconic(fg) or not user32.IsWindowVisible(fg):
+            return False
+        name = ctypes.create_unicode_buffer(64)
+        user32.GetClassNameW(fg, name, 64)
+        if name.value in ("Progman", "WorkerW") or is_taskbar(fg):
+            return False
+        mon = user32.MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST)
+        if mon != user32.MonitorFromWindow(own_hwnd, MONITOR_DEFAULTTONEAREST):
+            return False
+        info = MONITORINFO()
+        info.cbSize = ctypes.sizeof(MONITORINFO)
+        if not user32.GetMonitorInfoW(mon, ctypes.byref(info)):
+            return False
+        rect = wintypes.RECT()
+        if not user32.GetWindowRect(fg, ctypes.byref(rect)):
+            return False
+        m = info.rcMonitor
+        return (rect.left <= m.left and rect.top <= m.top
+                and rect.right >= m.right and rect.bottom >= m.bottom)
     except Exception:
         return False
 
@@ -374,6 +426,7 @@ class UsageBar:
         self.suppress_raise_until = 0.0
         self._panel_close_job = None
         self._drag = None
+        self._fs_hidden = False
         self._strip_signature = None
 
         self.root = tk.Tk()
@@ -404,6 +457,7 @@ class UsageBar:
 
         self.reader = Reader(self.config)
         self.reader.start()
+        self.dock = dock.Dock()
 
         self.root.deiconify()
         self.root.update_idletasks()
@@ -422,6 +476,7 @@ class UsageBar:
         for delay in (800, 2000, 5000, 12000, 25000):
             self.root.after(delay, self._relayout)
         self.root.after(RELAYOUT_MS, self._relayout_loop)
+        self.root.after(DOCK_MS, self._dock_tick)
 
     # -- geometry ----------------------------------------------------------
 
@@ -453,6 +508,11 @@ class UsageBar:
         offset = round((340.67 + render.BADGE_W + (render.CARDS - 1) * (render.BADGE_W + render.COMPACT_W)) * self.scale)
         if rect and 24 < rect[3] - rect[1] < 200:
             x = rect[2] - offset
+            # Better: end just left of the weather button (or the tray),
+            # wherever it is today, so neither covers the other.
+            edge = self.dock.edge
+            if edge is not None and rect[0] < edge <= rect[2]:
+                x = edge - round(dock.GAP * self.scale) - width
             y = rect[1] + (rect[3] - rect[1] - height) // 2
         else:
             x = self.root.winfo_screenwidth() - offset
@@ -502,6 +562,22 @@ class UsageBar:
     def _relayout_loop(self):
         self._relayout()
         self.root.after(RELAYOUT_MS, self._relayout_loop)
+
+    def _dock_tick(self):
+        """Follow the weather/tray edge as it changes width."""
+        try:
+            if (self.config.get("x") is None and not self._drag
+                    and not self._fs_hidden and self.dock.edge is not None):
+                width = round(render.Layout.shell_width() * self.scale)
+                x, y = self._default_position()
+                if (x, y, width) != (self.root.winfo_x(), self.root.winfo_y(),
+                                     self.root.winfo_width()):
+                    self._place()
+                    if self.panel_for:
+                        self._draw_panel()
+        except Exception:
+            pass
+        self.root.after(DOCK_MS, self._dock_tick)
 
     def _hwnd(self, window):
         """The real top-level HWND behind a Tk window.
@@ -633,6 +709,19 @@ class UsageBar:
         self.root.after(1000, self._drain)
 
     def _keep_on_top(self):
+        hwnd = self._hwnd(self.root)
+        if fullscreen_over(hwnd):
+            if not self._fs_hidden:
+                self._fs_hidden = True
+                self._hide_panel()
+            if user32.IsWindowVisible(hwnd):
+                user32.ShowWindow(hwnd, SW_HIDE)
+            self.root.after(TOPMOST_MS, self._keep_on_top)
+            return
+        if self._fs_hidden:
+            self._fs_hidden = False
+            user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+            mark_topmost(hwnd)
         # Paused right after a login console opens, so the strip does not
         # fight the terminal the user is typing into.
         if time.time() >= self.suppress_raise_until:
